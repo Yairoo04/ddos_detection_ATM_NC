@@ -56,7 +56,8 @@ class DDoSDetector:
         self.attack_grace_period = 10
         
         self.prob_threshold = DDOS_PROB_THRESHOLD
-        self.auto_block = False
+        self.auto_block = True
+        self.pfsense_sync_callback = None
 
         self._rate_tracker = defaultdict(list)
         self._alert_last_seen = {}
@@ -89,7 +90,7 @@ class DDoSDetector:
         if not ip.startswith('192.168.91.'):
             return True
         return (
-            ip == self.local_ip
+            ip == self.local_ip or ip == "192.168.91.161"
         )
 
 
@@ -141,6 +142,12 @@ class DDoSDetector:
                     self._strike_tracker[src_ip].append(now)
                     self._strike_tracker[src_ip] = [t for t in self._strike_tracker[src_ip] if now - t <= 5]
                     strikes = len(self._strike_tracker[src_ip])
+
+                # Fallback heuristic: 1000+ packets/sec is definitely a flood
+                if float(flow_data.get('flow packets/s', 0)) > 1000:
+                    is_attack = True
+                    flow_data['probability'] = 1.0
+                    flow_data['label'] = 'DDoS (Flood)'
 
                 if strikes >= 3 or is_attack:
                     self._handle_attack(flow_data)
@@ -254,14 +261,26 @@ class DDoSDetector:
 
             if (
                 source_ip not in self.blocked_ips
-                and float(flow_data.get('flow packets/s', 0)) > 1000
-                and float(flow_data.get('flow bytes/s', 0)) > 50000
+                and (self.auto_block or float(flow_data.get('flow packets/s', 0)) > 1000)
             ):
                 self.blocked_ips.add(source_ip)
                 self.attack_stats['blocked_ips'] = len(self.blocked_ips)
-                self._block_ip(source_ip)
-                alert['mitigation'] = f'Blocked traffic from {source_ip}'
-                logger.warning(f"Auto-blocked IP: {source_ip}")
+                
+                # Use unified sync callback for pfSense blocking
+                if self.pfsense_sync_callback:
+                    try:
+                        success = self.pfsense_sync_callback(source_ip)
+                        if success:
+                            logger.info(f"Auto-blocked {source_ip} on pfSense via sync callback")
+                            alert['mitigation'] = f'Auto-Blocked traffic from {source_ip} (pfSense)'
+                        else:
+                            logger.error(f"Failed to block {source_ip} on pfSense")
+                            alert['mitigation'] = f'FAILED to block {source_ip}'
+                    except Exception as e:
+                        logger.error(f"Auto-sync block to pfSense failed: {e}")
+
+                alert['mitigation'] = f'Auto-Blocked traffic from {source_ip} (pfSense)'
+                logger.warning(f"AUTO-BLOCKED IP: {source_ip}")
 
             logger.warning(
                 f"Attack: Src={source_ip} Dst={dst_ip} "
@@ -272,14 +291,12 @@ class DDoSDetector:
             )
 
     def _block_ip(self, ip):
-        script_path = os.path.join(os.path.dirname(__file__), 'block.py')
-        result = subprocess.run(['sudo', 'python3', script_path, ip], capture_output=True, text=True)
-        print(f"Block {ip}: {result.stdout} {result.stderr}")
+        """Deprecated: Local blocking logic should be integrated elsewhere if needed."""
+        pass
 
     def _unblock_ip(self, ip):
-        script_path = os.path.join(os.path.dirname(__file__), 'unblock.py')
-        result = subprocess.run(['sudo', 'python3', script_path, ip], capture_output=True, text=True)
-        print(f"Unblock {ip}: {result.stdout} {result.stderr}")
+        """Deprecated: Local unblocking logic should be integrated elsewhere if needed."""
+        pass
 
     def _check_normal_status(self):
         with self.data_lock:

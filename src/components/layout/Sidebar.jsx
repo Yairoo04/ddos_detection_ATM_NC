@@ -3,14 +3,18 @@ import {
   ShieldAlert, 
   Activity, 
   Settings,
-  List
+  List,
+  Shield
 } from 'lucide-react';
 
 export default function Sidebar() {
   const links = [
     { name: 'Dashboard', path: '/', icon: Activity },
     { name: 'SOC Monitor', path: '/monitor', icon: ShieldAlert },
+    { name: 'PfSense Analytics', path: '/pfsense', icon: Shield },
     { name: 'Logs', path: '/logs', icon: List },
+
+
   ];
 
   return (

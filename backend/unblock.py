@@ -1,5 +1,8 @@
 import paramiko
 import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 
 def unblock_ip_pfsense(host, username, password, interface, ip_to_block):
     try:
@@ -8,7 +11,7 @@ def unblock_ip_pfsense(host, username, password, interface, ip_to_block):
 
         ssh_client.connect(hostname=host, username=username, password=password)
 
-        command = f"easyrule unblock {interface} {ip_to_block}"
+        command = f"pfctl -t DDoS_Blocked_IPs -T delete {ip_to_block}"
 
         stdin, stdout, stderr = ssh_client.exec_command(command)
 
@@ -40,6 +43,6 @@ if __name__ == "__main__":
         config.pfsense_host,
         config.pfsense_username,
         config.pfsense_password,
-        config.pfsense_interface,
+        config.pfsense_wan_interface,
         ip_to_block
     )

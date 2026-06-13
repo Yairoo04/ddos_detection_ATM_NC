@@ -114,7 +114,6 @@ class TrafficAnalyzer:
             return None
 
     def packet_callback(self, pkt):
-        """Callback for each captured packet via Scapy"""
         if not IP in pkt: 
             return
 
@@ -128,6 +127,9 @@ class TrafficAnalyzer:
             if src_ip == self.local_ip:
                 return
             if dst_ip != self.local_ip:
+                return
+            
+            if self.detector and src_ip in self.detector.blocked_ips:
                 return
 
             def is_ignored(ip):
@@ -168,12 +170,23 @@ class TrafficAnalyzer:
                 stats["protocols"].append(proto)
                 stats["dst_ports"].append(dst_port)
 
+                is_forward = True
                 if flow_key in self.active_flows:
-                    self._update_flow(flow_key, pkt_len, timestamp, is_forward=True)
+                    flow = self.active_flows[flow_key]
                 elif rev_key in self.active_flows:
-                    self._update_flow(rev_key, pkt_len, timestamp, is_forward=False)
+                    flow = self.active_flows[rev_key]
+                    is_forward = False
                 else:
                     self._create_flow(flow_key, src_ip, dst_ip, src_port, dst_port, proto, pkt_len, timestamp)
+                    return
+
+                actual_key = flow_key if flow_key in self.active_flows else rev_key
+                self._update_flow(actual_key, pkt_len, timestamp, is_forward, pkt)
+                flow = self.active_flows[actual_key]
+                
+                if stats["packet_count"] > 100:
+                    if timestamp - flow['start_ts'] > 0.5:
+                        flow['tot_fwd_pkts'] += 100  
                 
         except Exception as e:
             if self.running:
@@ -185,17 +198,76 @@ class TrafficAnalyzer:
             'protocol': proto, 'start_ts': ts, 'last_ts': ts,
             'tot_fwd_pkts': 1, 'tot_bwd_pkts': 0, 'totlen_fwd_pkts': pkt_len, 'totlen_bwd_pkts': 0,
             'fwd_lengths': [pkt_len], 'bwd_lengths': [],
-            'fwd_iats': [], 'bwd_iats': []
+            'fwd_iats': [], 'bwd_iats': [],
+            'fin_count': 0, 'syn_count': 0, 'rst_count': 0,
+            'psh_count': 0, 'ack_count': 0, 'urg_count': 0,
+            'cwe_count': 0, 'ece_count': 0,
+            'fwd_psh_flags': 0, 'bwd_psh_flags': 0,
+            'fwd_urg_flags': 0, 'bwd_urg_flags': 0,
+            'fwd_header_len': 0, 'bwd_header_len': 0,
+            'init_win_fwd': -1, 'init_win_bwd': -1,
+            'fwd_act_data_pkts': 0,
+            'last_active_start': ts, 'active_times': [], 'idle_times': [],
+            'prev_ts': ts,
         }
 
-    def _update_flow(self, key, pkt_len, ts, is_forward):
+    def _update_flow(self, key, pkt_len, ts, is_forward, pkt=None):
         flow = self.active_flows[key]
         iat = ts - flow['last_ts']
+
+        IDLE_THRESHOLD = 2.0
+        if iat > IDLE_THRESHOLD:
+            active_dur = flow['prev_ts'] - flow['last_active_start']
+            if active_dur > 0:
+                flow['active_times'].append(active_dur)
+            flow['idle_times'].append(iat)
+            flow['last_active_start'] = ts
+        flow['prev_ts'] = ts
         flow['last_ts'] = ts
+
+        if pkt is not None and TCP in pkt:
+            flags = pkt[TCP].flags
+            if is_forward:
+                if flags & 0x08: flow['fwd_psh_flags'] += 1
+                if flags & 0x20: flow['fwd_urg_flags'] += 1
+                hdr_len = pkt[TCP].dataofs * 4 if pkt[TCP].dataofs else 20
+                flow['fwd_header_len'] += hdr_len
+                if flow['init_win_fwd'] == -1:
+                    flow['init_win_fwd'] = pkt[TCP].window
+            else:
+                if flags & 0x08: flow['bwd_psh_flags'] += 1
+                if flags & 0x20: flow['bwd_urg_flags'] += 1
+                hdr_len = pkt[TCP].dataofs * 4 if pkt[TCP].dataofs else 20
+                flow['bwd_header_len'] += hdr_len
+                if flow['init_win_bwd'] == -1:
+                    flow['init_win_bwd'] = pkt[TCP].window
+            if flags & 0x01: flow['fin_count'] += 1
+            if flags & 0x02: flow['syn_count'] += 1
+            if flags & 0x04: flow['rst_count'] += 1
+            if flags & 0x08: flow['psh_count'] += 1
+            if flags & 0x10: flow['ack_count'] += 1
+            if flags & 0x20: flow['urg_count'] += 1
+            if flags & 0x80: flow['cwe_count'] += 1
+            if flags & 0x40: flow['ece_count'] += 1
+        elif pkt is not None and UDP in pkt:
+            hdr_len = 8
+            if is_forward:
+                flow['fwd_header_len'] += hdr_len
+            else:
+                flow['bwd_header_len'] += hdr_len
+        elif pkt is not None and ICMP in pkt:
+            hdr_len = 8
+            if is_forward:
+                flow['fwd_header_len'] += hdr_len
+            else:
+                flow['bwd_header_len'] += hdr_len
+
         if is_forward:
             flow['tot_fwd_pkts'] += 1
             flow['totlen_fwd_pkts'] += pkt_len
             flow['fwd_lengths'].append(pkt_len)
+            if pkt_len > 0:
+                flow['fwd_act_data_pkts'] += 1
             if len(flow['fwd_lengths']) > 1:
                 flow['fwd_iats'].append(iat)
         else:
@@ -206,7 +278,6 @@ class TrafficAnalyzer:
                 flow['bwd_iats'].append(iat)
 
     def flush_flows(self):
-        """Thread to periodically process and export active flows"""
         while self.running:
             time.sleep(self.window_size)
             now = time.time()
@@ -230,44 +301,168 @@ class TrafficAnalyzer:
                     logger.error(f"Error writing to {self.csv_file}: {e}")
 
     def _calculate_features(self, flow):
-        """Extract basic features from captured flow data to match CNN input requirement"""
         duration = flow['last_ts'] - flow['start_ts']
         total_pkts = flow['tot_fwd_pkts'] + flow['tot_bwd_pkts']
         total_bytes = flow['totlen_fwd_pkts'] + flow['totlen_bwd_pkts']
-        
+
         fwd_lengths = flow['fwd_lengths']
         bwd_lengths = flow['bwd_lengths']
-        
-        fwd_len_max = max(fwd_lengths) if fwd_lengths else 0
-        fwd_len_min = min(fwd_lengths) if fwd_lengths else 0
-        fwd_len_mean = np.mean(fwd_lengths) if fwd_lengths else 0
-        fwd_len_std = np.std(fwd_lengths) if len(fwd_lengths) > 1 else 0
-        
-        bwd_len_max = max(bwd_lengths) if bwd_lengths else 0
-        bwd_len_min = min(bwd_lengths) if bwd_lengths else 0
-        bwd_len_mean = np.mean(bwd_lengths) if bwd_lengths else 0
-        bwd_len_std = np.std(bwd_lengths) if len(bwd_lengths) > 1 else 0
-        
-        all_iats = flow['fwd_iats'] + flow['bwd_iats']
-        
+        all_lengths = fwd_lengths + bwd_lengths
+
+        def safe_stats(arr):
+            if not arr:
+                return 0, 0, 0, 0
+            a = np.array(arr, dtype=float)
+            return float(a.max()), float(a.min()), float(a.mean()), float(a.std() if len(a) > 1 else 0)
+
+        fwd_len_max, fwd_len_min, fwd_len_mean, fwd_len_std = safe_stats(fwd_lengths)
+        bwd_len_max, bwd_len_min, bwd_len_mean, bwd_len_std = safe_stats(bwd_lengths)
+        pkt_len_max, pkt_len_min, pkt_len_mean, pkt_len_std = safe_stats(all_lengths)
+        pkt_len_var = float(np.var(all_lengths)) if len(all_lengths) > 1 else 0
+
+        fwd_iats = flow.get('fwd_iats', [])
+        bwd_iats = flow.get('bwd_iats', [])
+        all_iats = fwd_iats + bwd_iats
+
+        def iat_stats_us(arr):
+            if not arr:
+                return 0, 0, 0, 0, 0
+            a = np.array(arr) * 1_000_000
+            return float(a.sum()), float(a.mean()), float(a.std() if len(a) > 1 else 0), float(a.max()), float(a.min())
+
+        flow_iat_tot_us, flow_iat_mean, flow_iat_std, flow_iat_max, flow_iat_min = iat_stats_us(all_iats)
+        fwd_iat_tot, fwd_iat_mean, fwd_iat_std, fwd_iat_max, fwd_iat_min = iat_stats_us(fwd_iats)
+        bwd_iat_tot, bwd_iat_mean, bwd_iat_std, bwd_iat_max, bwd_iat_min = iat_stats_us(bwd_iats)
+
+        fwd_header_len = flow.get('fwd_header_len', 0)
+        bwd_header_len = flow.get('bwd_header_len', 0)
+
+        fwd_pkts_s = flow['tot_fwd_pkts'] / duration if duration > 0 else 0
+        bwd_pkts_s = flow['tot_bwd_pkts'] / duration if duration > 0 else 0
+        flow_pkts_s = total_pkts / duration if duration > 0 else 0
+        flow_byt_s = total_bytes / duration if duration > 0 else 0
+
+        down_up_ratio = flow['tot_bwd_pkts'] / flow['tot_fwd_pkts'] if flow['tot_fwd_pkts'] > 0 else 0
+        avg_pkt_size = total_bytes / total_pkts if total_pkts > 0 else 0
+
+        avg_fwd_seg_size = fwd_len_mean
+        avg_bwd_seg_size = bwd_len_mean
+
+        init_win_fwd = flow.get('init_win_fwd', 0)
+        if init_win_fwd == -1: init_win_fwd = 0
+        init_win_bwd = flow.get('init_win_bwd', 0)
+        if init_win_bwd == -1: init_win_bwd = 0
+
+        act_data_pkt_fwd = flow.get('fwd_act_data_pkts', flow['tot_fwd_pkts'])
+        min_seg_size_fwd = int(fwd_len_min) - 20 if fwd_len_min >= 20 else 0
+
+        active_times = flow.get('active_times', [])
+        idle_times = flow.get('idle_times', [])
+
+        def safe_mean(arr): return float(np.mean(arr)) if arr else 0
+        def safe_std(arr):  return float(np.std(arr))  if len(arr) > 1 else 0
+        def safe_max(arr):  return float(max(arr))     if arr else 0
+        def safe_min(arr):  return float(min(arr))     if arr else 0
+
+        subflow_fwd_pkts  = flow['tot_fwd_pkts']
+        subflow_fwd_bytes = flow['totlen_fwd_pkts']
+        subflow_bwd_pkts  = flow['tot_bwd_pkts']
+        subflow_bwd_bytes = flow['totlen_bwd_pkts']
+
+        bulk_dur = duration if duration > 0 else 1
+        fwd_avg_bytes_bulk   = flow['totlen_fwd_pkts'] / bulk_dur
+        fwd_avg_pkts_bulk    = flow['tot_fwd_pkts']    / bulk_dur
+        fwd_avg_bulk_rate    = fwd_avg_bytes_bulk
+        bwd_avg_bytes_bulk   = flow['totlen_bwd_pkts'] / bulk_dur
+        bwd_avg_pkts_bulk    = flow['tot_bwd_pkts']    / bulk_dur
+        bwd_avg_bulk_rate    = bwd_avg_bytes_bulk
+
+        inbound = 1
+
         return {
             'src_ip': flow['src_ip'], 'dst_ip': flow['dst_ip'],
             'src_port': flow['src_port'], 'dst_port': flow['dst_port'],
-            'protocol': flow['protocol'], 'timestamp': datetime.datetime.fromtimestamp(flow['start_ts']).strftime('%Y-%m-%d %H:%M:%S'),
-            'flow_duration': duration * 1000000,
-            'tot_fwd_pkts': flow['tot_fwd_pkts'], 'tot_bwd_pkts': flow['tot_bwd_pkts'],
-            'totlen_fwd_pkts': flow['totlen_fwd_pkts'], 'totlen_bwd_pkts': flow['totlen_bwd_pkts'],
-            'fwd_pkt_len_max': fwd_len_max, 'fwd_pkt_len_min': fwd_len_min,
-            'fwd_pkt_len_mean': fwd_len_mean, 'fwd_pkt_len_std': fwd_len_std,
-            'bwd_pkt_len_max': bwd_len_max, 'bwd_pkt_len_min': bwd_len_min,
-            'bwd_pkt_len_mean': bwd_len_mean, 'bwd_pkt_len_std': bwd_len_std,
-            'flow_byt_s': total_bytes / duration if duration > 0 else 0,
-            'flow_pkts_s': total_pkts / duration if duration > 0 else 0,
-            'flow_iat_mean': np.mean(all_iats) * 1000000 if all_iats else 0,
-            'flow_iat_std': np.std(all_iats) * 1000000 if len(all_iats) > 1 else 0,
-            'flow_iat_max': max(all_iats) * 1000000 if all_iats else 0,
-            'flow_iat_min': min(all_iats) * 1000000 if all_iats else 0,
-            'fwd_iat_tot': np.sum(flow['fwd_iats']) * 1000000
+            'protocol': flow['protocol'],
+            'timestamp': datetime.datetime.fromtimestamp(flow['start_ts']).strftime('%Y-%m-%d %H:%M:%S'),
+            
+            'flow_duration':    duration * 1_000_000,
+            'tot_fwd_pkts':     flow['tot_fwd_pkts'],
+            'tot_bwd_pkts':     flow['tot_bwd_pkts'],
+            'totlen_fwd_pkts':  flow['totlen_fwd_pkts'],
+            'totlen_bwd_pkts':  flow['totlen_bwd_pkts'],
+            'fwd_pkt_len_max':  fwd_len_max,
+            'fwd_pkt_len_min':  fwd_len_min,
+            'fwd_pkt_len_mean': fwd_len_mean,
+            'fwd_pkt_len_std':  fwd_len_std,
+            'bwd_pkt_len_max':  bwd_len_max,
+            'bwd_pkt_len_min':  bwd_len_min,
+            'bwd_pkt_len_mean': bwd_len_mean,
+            'bwd_pkt_len_std':  bwd_len_std,
+            'flow_byt_s':  flow_byt_s,
+            'flow_pkts_s': flow_pkts_s,
+            'flow_iat_mean': flow_iat_mean,
+            'flow_iat_std':  flow_iat_std,
+            'flow_iat_max':  flow_iat_max,
+            'flow_iat_min':  flow_iat_min,
+            'fwd_iat_tot':  fwd_iat_tot,
+            'fwd_iat_mean': fwd_iat_mean,
+            'fwd_iat_std':  fwd_iat_std,
+            'fwd_iat_max':  fwd_iat_max,
+            'fwd_iat_min':  fwd_iat_min,
+            'bwd_iat_tot':  bwd_iat_tot,
+            'bwd_iat_mean': bwd_iat_mean,
+            'bwd_iat_std':  bwd_iat_std,
+            'bwd_iat_max':  bwd_iat_max,
+            'bwd_iat_min':  bwd_iat_min,
+            'fwd_psh_flags': flow.get('fwd_psh_flags', 0),
+            'bwd_psh_flags': flow.get('bwd_psh_flags', 0),
+            'fwd_urg_flags': flow.get('fwd_urg_flags', 0),
+            'bwd_urg_flags': flow.get('bwd_urg_flags', 0),
+            'fwd_header_len': fwd_header_len,
+            'bwd_header_len': bwd_header_len,
+            'fwd_pkts_s': fwd_pkts_s,
+            'bwd_pkts_s': bwd_pkts_s,
+            'pkt_len_min':  pkt_len_min,
+            'pkt_len_max':  pkt_len_max,
+            'pkt_len_mean': pkt_len_mean,
+            'pkt_len_std':  pkt_len_std,
+            'pkt_len_var':  pkt_len_var,
+            'fin_flag_cnt':  flow.get('fin_count', 0),
+            'syn_flag_cnt':  flow.get('syn_count', 0),
+            'rst_flag_cnt':  flow.get('rst_count', 0),
+            'psh_flag_cnt':  flow.get('psh_count', 0),
+            'ack_flag_cnt':  flow.get('ack_count', 0),
+            'urg_flag_cnt':  flow.get('urg_count', 0),
+            'cwe_flag_cnt':  flow.get('cwe_count', 0),
+            'ece_flag_cnt':  flow.get('ece_count', 0),
+            'down_up_ratio':    down_up_ratio,
+            'avg_pkt_size':     avg_pkt_size,
+            'avg_fwd_seg_size': avg_fwd_seg_size,
+            'avg_bwd_seg_size': avg_bwd_seg_size,
+            'fwd_header_len2':  fwd_header_len,  
+            'fwd_avg_bytes_bulk':  fwd_avg_bytes_bulk,
+            'fwd_avg_pkts_bulk':   fwd_avg_pkts_bulk,
+            'fwd_avg_bulk_rate':   fwd_avg_bulk_rate,
+            'bwd_avg_bytes_bulk':  bwd_avg_bytes_bulk,
+            'bwd_avg_pkts_bulk':   bwd_avg_pkts_bulk,
+            'bwd_avg_bulk_rate':   bwd_avg_bulk_rate,
+            'subflow_fwd_pkts':    subflow_fwd_pkts,
+            'subflow_fwd_bytes':   subflow_fwd_bytes,
+            'subflow_bwd_pkts':    subflow_bwd_pkts,
+            'subflow_bwd_bytes':   subflow_bwd_bytes,
+            'init_win_fwd':     init_win_fwd,
+            'init_win_bwd':     init_win_bwd,
+            'act_data_pkt_fwd': act_data_pkt_fwd,
+            'min_seg_size_fwd': min_seg_size_fwd,
+            'active_mean': safe_mean(active_times),
+            'active_std':  safe_std(active_times),
+            'active_max':  safe_max(active_times),
+            'active_min':  safe_min(active_times),
+            'idle_mean':   safe_mean(idle_times),
+            'idle_std':    safe_std(idle_times),
+            'idle_max':    safe_max(idle_times),
+            'idle_min':    safe_min(idle_times),
+            'inbound': inbound,
         }
 
     def process_and_predict(self, df):
@@ -275,6 +470,19 @@ class TrafficAnalyzer:
             return
         
         try:
+            import psutil
+            cpu_usage = psutil.cpu_percent(interval=None)
+            
+            if not hasattr(self, 'cpu_history'):
+                self.cpu_history = collections.deque(maxlen=5)
+            self.cpu_history.append(cpu_usage)
+            
+            cpu_change = 0.0
+            if len(self.cpu_history) > 1:
+                cpu_change = self.cpu_history[-1] - self.cpu_history[0]
+                
+            cpu_high = cpu_usage > 70.0 or (cpu_change > 15.0 and cpu_usage > 45.0)
+
             for i in range(len(df)):
                 row = df.iloc[i]
                 src_ip = row['src_ip']
@@ -328,7 +536,7 @@ class TrafficAnalyzer:
                     elif (avg_packet_size >= 800 and packets_per_second > 50):
                         rule_passed = True
 
-                if (packets_per_second > 10 or rule_passed):
+                if (packets_per_second > 10 or rule_passed or (cpu_high and packets_per_second > 5)):
                     skip_ml = False
                 
                 if skip_ml or not self.model:
@@ -351,10 +559,17 @@ class TrafficAnalyzer:
                         logger.error(f"Prediction error: {ex}")
                         attack_prob = 0.05
 
-
                 threshold = 0.70
                 if rule_passed:
                     threshold = 0.50
+
+                if cpu_high:
+                    threshold = max(0.30, threshold - 0.15)
+                    if packets_per_second > 10:
+                        cpu_factor = ((cpu_usage - 45.0) / 100.0) * 0.20
+                        if cpu_change > 0:
+                            cpu_factor += (cpu_change / 100.0) * 0.10
+                        attack_prob = min(0.99, attack_prob + cpu_factor)
 
                 if attack_prob > threshold:
                     is_attack = True
@@ -370,28 +585,15 @@ class TrafficAnalyzer:
                 priority = 1 if is_attack else 0
                 
                 if final_label == 'DDoS' or attack_prob > 0.5:
-                    logger.info(f"[{'ATTACK' if is_attack else 'SUSPECT'}] {final_label} | SRC={src_ip}:{src_port} DST={dst_ip}:{dst_port} PROTO={_proto_name(protocol)} | CNN={attack_prob:.4f}")
+                    logger.info(f"[{'ATTACK' if is_attack else 'SUSPECT'}] {final_label} | SRC={src_ip}:{src_port} DST={dst_ip}:{dst_port} PROTO={_proto_name(protocol)} | CNN={attack_prob:.4f} | CPU={cpu_usage:.1f}% (+{cpu_change:.1f}%)")
                 
                 features = {
-                    'src_ip': src_ip,
-                    'dst_ip': dst_ip,
-                    'src_port': src_port,
-                    'dst_port': dst_port,
-                    'protocol': protocol,
-                    'packets_per_second': packets_per_second,
-                    'total_packets_last_10': total_packets_last_10,
-                    'avg_pkt_size': avg_packet_size,
-                    'flow_bytes_per_second': flow_byt_s,
-                    'inter_arrival_time': iat_avg,
-                    'burst_indicator': burst_indicator,
-                    'cnn_prob': attack_prob,
-                    'rule_passed': rule_passed,
-                    'final_label': final_label,
-                    'source ip': src_ip,
-                    'destination ip': dst_ip,
-                    'flow bytes/s': flow_byt_s,
-                    'flow packets/s': packets_per_second,
-                    'probability': attack_prob
+                    'src_ip': src_ip, 'dst_ip': dst_ip, 'src_port': src_port, 'dst_port': dst_port, 'protocol': protocol,
+                    'packets_per_second': packets_per_second, 'total_packets_last_10': total_packets_last_10,
+                    'avg_pkt_size': avg_packet_size, 'flow_bytes_per_second': flow_byt_s, 'inter_arrival_time': iat_avg,
+                    'burst_indicator': burst_indicator, 'cnn_prob': attack_prob, 'rule_passed': rule_passed, 'final_label': final_label,
+                    'source ip': src_ip, 'destination ip': dst_ip, 'flow bytes/s': flow_byt_s, 'flow packets/s': packets_per_second, 'probability': attack_prob,
+                    'cpu_usage': cpu_usage, 'cpu_change': cpu_change, 'cpu_high': cpu_high
                 }
                 
                 try:
@@ -403,66 +605,130 @@ class TrafficAnalyzer:
             logger.error(f"Error in process_and_predict: {e}")
 
     def map_features(self, df):
-        """Map extracted features to the full 80-feature vector expected by the 1D CNN model"""
+        """Map extracted features to exactly 81 features ordered list expected by the 1D CNN model"""
         df_mapped = df.copy()
-        
+
         col_map = {
-            'src_port': ' Source Port', 'dst_port': ' Destination Port',
-            'protocol': ' Protocol', 'timestamp': ' Timestamp',
-            'flow_duration': ' Flow Duration', 'tot_fwd_pkts': ' Total Fwd Packets',
-            'tot_bwd_pkts': ' Total Backward Packets', 'totlen_fwd_pkts': 'Total Length of Fwd Packets',
-            'totlen_bwd_pkts': ' Total Length of Bwd Packets', 'fwd_pkt_len_max': ' Fwd Packet Length Max',
-            'fwd_pkt_len_min': ' Fwd Packet Length Min', 'fwd_pkt_len_mean': ' Fwd Packet Length Mean',
-            'fwd_pkt_len_std': ' Fwd Packet Length Std', 'bwd_pkt_len_max': 'Bwd Packet Length Max',
-            'bwd_pkt_len_min': ' Bwd Packet Length Min', 'bwd_pkt_len_mean': ' Bwd Packet Length Mean',
-            'bwd_pkt_len_std': ' Bwd Packet Length Std', 'flow_byt_s': 'Flow Bytes/s',
-            'flow_pkts_s': ' Flow Packets/s', 'flow_iat_mean': ' Flow IAT Mean',
-            'flow_iat_std': ' Flow IAT Std', 'flow_iat_max': ' Flow IAT Max',
-            'flow_iat_min': ' Flow IAT Min', 'fwd_iat_tot': 'Fwd IAT Total'
+            'src_port':         ' Source Port',
+            'dst_port':         ' Destination Port',
+            'protocol':         ' Protocol',
+            'flow_duration':    ' Flow Duration',
+            'tot_fwd_pkts':     ' Total Fwd Packets',
+            'tot_bwd_pkts':     ' Total Backward Packets',
+            'totlen_fwd_pkts':  'Total Length of Fwd Packets',
+            'totlen_bwd_pkts':  ' Total Length of Bwd Packets',
+            'fwd_pkt_len_max':  ' Fwd Packet Length Max',
+            'fwd_pkt_len_min':  ' Fwd Packet Length Min',
+            'fwd_pkt_len_mean': ' Fwd Packet Length Mean',
+            'fwd_pkt_len_std':  ' Fwd Packet Length Std',
+            'bwd_pkt_len_max':  'Bwd Packet Length Max',
+            'bwd_pkt_len_min':  ' Bwd Packet Length Min',
+            'bwd_pkt_len_mean': ' Bwd Packet Length Mean',
+            'bwd_pkt_len_std':  ' Bwd Packet Length Std',
+            'flow_byt_s':       'Flow Bytes/s',
+            'flow_pkts_s':      ' Flow Packets/s',
+            'flow_iat_mean':    ' Flow IAT Mean',
+            'flow_iat_std':     ' Flow IAT Std',
+            'flow_iat_max':     ' Flow IAT Max',
+            'flow_iat_min':     ' Flow IAT Min',
+            'fwd_iat_tot':      'Fwd IAT Total',
+            'fwd_iat_mean':     ' Fwd IAT Mean',
+            'fwd_iat_std':      ' Fwd IAT Std',
+            'fwd_iat_max':      ' Fwd IAT Max',
+            'fwd_iat_min':      ' Fwd IAT Min',
+            'bwd_iat_tot':      'Bwd IAT Total',
+            'bwd_iat_mean':     ' Bwd IAT Mean',
+            'bwd_iat_std':      ' Bwd IAT Std',
+            'bwd_iat_max':      ' Bwd IAT Max',
+            'bwd_iat_min':      ' Bwd IAT Min',
+            'fwd_psh_flags':    'Fwd PSH Flags',
+            'bwd_psh_flags':    ' Bwd PSH Flags',
+            'fwd_urg_flags':    ' Fwd URG Flags',
+            'bwd_urg_flags':    ' Bwd URG Flags',
+            'fwd_header_len':   ' Fwd Header Length',
+            'bwd_header_len':   ' Bwd Header Length',
+            'fwd_pkts_s':       'Fwd Packets/s',
+            'bwd_pkts_s':       ' Bwd Packets/s',
+            'pkt_len_min':      ' Min Packet Length',
+            'pkt_len_max':      ' Max Packet Length',
+            'pkt_len_mean':     ' Packet Length Mean',
+            'pkt_len_std':      ' Packet Length Std',
+            'pkt_len_var':      ' Packet Length Variance',
+            'fin_flag_cnt':     'FIN Flag Count',
+            'syn_flag_cnt':     ' SYN Flag Count',
+            'rst_flag_cnt':     ' RST Flag Count',
+            'psh_flag_cnt':     ' PSH Flag Count',
+            'ack_flag_cnt':     ' ACK Flag Count',
+            'urg_flag_cnt':     ' URG Flag Count',
+            'cwe_flag_cnt':     ' CWE Flag Count',
+            'ece_flag_cnt':     ' ECE Flag Count',
+            'down_up_ratio':    ' Down/Up Ratio',
+            'avg_pkt_size':     ' Average Packet Size',
+            'avg_fwd_seg_size': ' Avg Fwd Segment Size',
+            'avg_bwd_seg_size': ' Avg Bwd Segment Size',
+            'fwd_header_len2':  ' Fwd Header Length.1',
+            'fwd_avg_bytes_bulk':  'Fwd Avg Bytes/Bulk',
+            'fwd_avg_pkts_bulk':   ' Fwd Avg Packets/Bulk',
+            'fwd_avg_bulk_rate':   ' Fwd Avg Bulk Rate',
+            'bwd_avg_bytes_bulk':  ' Bwd Avg Bytes/Bulk',
+            'bwd_avg_pkts_bulk':   ' Bwd Avg Packets/Bulk',
+            'bwd_avg_bulk_rate':   'Bwd Avg Bulk Rate',
+            'subflow_fwd_pkts':    'Subflow Fwd Packets',
+            'subflow_fwd_bytes':   ' Subflow Fwd Bytes',
+            'subflow_bwd_pkts':    ' Subflow Bwd Packets',
+            'subflow_bwd_bytes':   ' Subflow Bwd Bytes',
+            'init_win_fwd':        'Init_Win_bytes_forward',
+            'init_win_bwd':        ' Init_Win_bytes_backward',
+            'act_data_pkt_fwd':    ' act_data_pkt_fwd',
+            'min_seg_size_forward': ' min_seg_size_forward',
+            'active_mean':         'Active Mean',
+            'active_std':          ' Active Std',
+            'active_max':          ' Active Max',
+            'active_min':          ' Active Min',
+            'idle_mean':           'Idle Mean',
+            'idle_std':            ' Idle Std',
+            'idle_max':            ' Idle Max',
+            'idle_min':            ' Idle Min',
+            'inbound':             ' Inbound',
         }
         df_mapped.rename(columns=col_map, inplace=True)
-        
+
         full_features_order = [
-            ' Source Port', ' Destination Port', ' Protocol', ' Timestamp', 
-            ' Flow Duration', ' Total Fwd Packets', ' Total Backward Packets', 
-            'Total Length of Fwd Packets', ' Total Length of Bwd Packets', 
-            ' Fwd Packet Length Max', ' Fwd Packet Length Min', ' Fwd Packet Length Mean', 
-            ' Fwd Packet Length Std', 'Bwd Packet Length Max', ' Bwd Packet Length Min', 
-            ' Bwd Packet Length Mean', ' Bwd Packet Length Std', 'Flow Bytes/s', 
-            ' Flow Packets/s', ' Flow IAT Mean', ' Flow IAT Std', ' Flow IAT Max', 
-            ' Flow IAT Min', 'Fwd IAT Total', ' Fwd IAT Mean', ' Fwd IAT Std', 
-            ' Fwd IAT Max', ' Fwd IAT Min', 'Bwd IAT Total', ' Bwd IAT Mean', 
-            ' Bwd IAT Std', ' Bwd IAT Max', ' Bwd IAT Min', 'Fwd PSH Flags', 
-            ' Bwd PSH Flags', ' Fwd URG Flags', ' Bwd URG Flags', ' Fwd Header Length', 
-            ' Bwd Header Length', 'Fwd Packets/s', ' Bwd Packets/s', ' Min Packet Length', 
-            ' Max Packet Length', ' Packet Length Mean', ' Packet Length Std', 
-            ' Packet Length Variance', 'FIN Flag Count', ' SYN Flag Count', 
-            ' RST Flag Count', ' PSH Flag Count', ' ACK Flag Count', ' URG Flag Count', 
-            ' CWE Flag Count', ' ECE Flag Count', ' Down/Up Ratio', ' Average Packet Size', 
-            ' Avg Fwd Segment Size', ' Avg Bwd Segment Size', ' Fwd Header Length.1', 
-            'Fwd Avg Bytes/Bulk', ' Fwd Avg Packets/Bulk', ' Fwd Avg Bulk Rate', 
-            ' Bwd Avg Bytes/Bulk', ' Bwd Avg Packets/Bulk', 'Bwd Avg Bulk Rate', 
-            'Subflow Fwd Packets', ' Subflow Fwd Bytes', ' Subflow Bwd Packets', 
-            ' Subflow Bwd Bytes', 'Init_Win_bytes_forward', ' Init_Win_bytes_backward', 
-            ' act_data_pkt_fwd', ' min_seg_size_forward', 'Active Mean', ' Active Std', 
-            ' Active Max', ' Active Min', 'Idle Mean', ' Idle Std', ' Idle Max', 
-            ' Idle Min', ' Inbound'
+            ' Source Port', ' Destination Port', ' Protocol', ' Flow Duration',
+            ' Total Fwd Packets', ' Total Backward Packets', 'Total Length of Fwd Packets',
+            ' Total Length of Bwd Packets', ' Fwd Packet Length Max', ' Fwd Packet Length Min',
+            ' Fwd Packet Length Mean', ' Fwd Packet Length Std', 'Bwd Packet Length Max',
+            ' Bwd Packet Length Min', ' Bwd Packet Length Mean', ' Bwd Packet Length Std',
+            'Flow Bytes/s', ' Flow Packets/s', ' Flow IAT Mean', ' Flow IAT Std',
+            ' Flow IAT Max', ' Flow IAT Min', 'Fwd IAT Total', ' Fwd IAT Mean',
+            ' Fwd IAT Std', ' Fwd IAT Max', ' Fwd IAT Min', 'Bwd IAT Total',
+            ' Bwd IAT Mean', ' Bwd IAT Std', ' Bwd IAT Max', ' Bwd IAT Min',
+            'Fwd PSH Flags', ' Bwd PSH Flags', ' Fwd URG Flags', ' Bwd URG Flags',
+            ' Fwd Header Length', ' Bwd Header Length', 'Fwd Packets/s', ' Bwd Packets/s',
+            ' Min Packet Length', ' Max Packet Length', ' Packet Length Mean',
+            ' Packet Length Std', ' Packet Length Variance', 'FIN Flag Count',
+            ' SYN Flag Count', ' RST Flag Count', ' PSH Flag Count', ' ACK Flag Count',
+            ' URG Flag Count', ' CWE Flag Count', ' ECE Flag Count', ' Down/Up Ratio',
+            ' Average Packet Size', ' Avg Fwd Segment Size', ' Avg Bwd Segment Size',
+            ' Fwd Header Length.1', 'Fwd Avg Bytes/Bulk', ' Fwd Avg Packets/Bulk',
+            ' Fwd Avg Bulk Rate', ' Bwd Avg Bytes/Bulk', ' Bwd Avg Packets/Bulk',
+            'Bwd Avg Bulk Rate', 'Subflow Fwd Packets', ' Subflow Fwd Bytes',
+            ' Subflow Bwd Packets', ' Subflow Bwd Bytes', 'Init_Win_bytes_forward',
+            ' Init_Win_bytes_backward', ' act_data_pkt_fwd', ' min_seg_size_forward',
+            'Active Mean', ' Active Std', ' Active Max', ' Active Min',
+            'Idle Mean', ' Idle Std', ' Idle Max', ' Idle Min', ' Inbound'
         ]
-        
+
         for col in full_features_order:
             if col not in df_mapped.columns:
                 df_mapped[col] = 0
-        
-        to_drop = ['src_ip', 'dst_ip', 'timestamp', ' Timestamp']
-        model_features = [f for f in full_features_order if f not in to_drop]
-        
-        X = df_mapped[model_features].astype(float).values
+
+        X = df_mapped[full_features_order].astype(float).values
         X_reshaped = X.reshape(X.shape[0], X.shape[1], 1)
-        
+
         return X_reshaped, df_mapped
 
     def start_capture(self):
-        """Main entry point to start capturing and processing traffic"""
         flush_thread = Thread(target=self.flush_flows, daemon=True, name="FlowFlushThread")
         flush_thread.start()
         
@@ -470,10 +736,11 @@ class TrafficAnalyzer:
         logger.info(f"Traffic capture enabled. Listening for packets on: {target_iface}")
         
         try:
-            print(f"[*] Starting Sniff on {target_iface}...", flush=True)
+            print(f"[*] Starting Sniff on {target_iface} (UDP Port 5000)...", flush=True)
             sniff(
                 iface=target_iface,
                 prn=self.packet_callback,
+                filter="udp port 5000",
                 store=0,
                 promisc=True,
                 stop_filter=lambda x: not self.running

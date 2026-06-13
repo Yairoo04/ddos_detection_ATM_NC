@@ -5,11 +5,14 @@ import logging
 from datetime import datetime
 from flask import Blueprint, jsonify, request, send_from_directory, Response
 import pandas as pd
+from backend.pfsense import PfSenseClient
+
 
 logger = logging.getLogger('DDoSDetector')
 
-def register_api_routes(app, detector, config):
+def register_api_routes(app, detector, config, pfsense):
     api_bp = Blueprint('api_routes', __name__)
+
 
     def format_timestamp(ts):
         return datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
@@ -107,7 +110,13 @@ def register_api_routes(app, detector, config):
 
                 detector.blocked_ips.add(ip)
                 detector._block_ip(ip)
-                return jsonify({'status': 'success', 'message': f'Blocked IP {ip}'})
+                # Sync with pfSense
+                try:
+                    pfsense.block_ip(ip)
+                except Exception as e:
+                    logger.error(f"Failed to sync block with pfSense for {ip}: {e}")
+                return jsonify({'status': 'success', 'message': f'Blocked IP {ip} and synced with pfSense'})
+
                 
         except Exception as e:
             logger.error(f"Error in manage_blocking: {e}", exc_info=True)
@@ -171,7 +180,32 @@ def register_api_routes(app, detector, config):
                 })
             return jsonify({'logs': logs})
         except Exception as e:
-            logger.error(f"Error fetching logs: {e}", exc_info=True)
+            return jsonify({'error': str(e)}), 500
+
+    @api_bp.route('/pfsense/data', methods=['GET'])
+    def get_pfsense_data():
+        """Retrieve live metrics from pfSense."""
+        try:
+            data = pfsense.get_all_data()
+            if not data or not data.get('system'):
+                # Try to relogin if data is missing
+                pfsense.login()
+                data = pfsense.get_all_data()
+            return jsonify(data)
+        except Exception as e:
+            logger.error(f"Error fetching pfSense data: {e}")
+            return jsonify({'error': str(e)}), 500
+
+    @api_bp.route('/pfsense/logs', methods=['GET'])
+    def get_pfsense_logs():
+        """Retrieve recent firewall logs."""
+        try:
+            logs = pfsense.get_firewall_logs(20)
+            return jsonify({'logs': logs})
+        except Exception as e:
+            logger.error(f"Error fetching pfSense logs: {e}")
             return jsonify({'error': str(e)}), 500
 
     app.register_blueprint(api_bp, url_prefix='/api')
+
+

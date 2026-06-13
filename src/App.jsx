@@ -7,6 +7,8 @@ import DashboardView from './components/DashboardView';
 import SOCMonitorView from './components/SOCMonitorView';
 import LogsView from './components/LogsView';
 import SettingsView from './components/SettingsView';
+import PfSenseView from './components/PfSenseView';
+
 
 function App() {
   const [data, setData] = useState({
@@ -112,7 +114,9 @@ function App() {
               fetchBlockedIPs={fetchBlocked}
             />
           } />
+          <Route path="pfsense" element={<PfSenseView />} />
           <Route path="settings" element={<SettingsView config={config} setConfig={setConfig} />} />
+
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
